@@ -26,6 +26,10 @@
 #include "platform.h"
 #include "net_bridge.h"
 
+/* adapter/entry.c: restore GPIO/PHY LED state before a warm reset. */
+void bw_led_off(void);
+void bw_led_restore(void);
+
 #ifndef BW_VENDOR_RAM_ENABLE
 #define BW_VENDOR_RAM_ENABLE 0
 #endif
@@ -520,6 +524,17 @@ static int bw_f7005_is_bad(void *context, uint32_t offset) {
  * write build (the one that can actually change flash) unlocks a real reset. */
 static int bw_f7005_reboot(void *context) {
     (void)context;
+    /* The external GPY211C has no hardware reset line.  Halt the active
+     * vendor Ethernet device first, then release the LED/PHY register we
+     * borrowed, so a warm PSCI reset does not leave the PHY in an active
+     * SGMII/2500BASE-X state. */
+    if (bw_eth && bw_eth->state == 2 && bw_eth->halt) {
+        bw_ub_call((uintptr_t)bw_eth->halt, (uintptr_t)bw_eth,
+                   0, 0, 0, 0, 0, &bw_gd_ptr);
+        bw_eth->state = 0;
+    }
+    bw_led_off();
+    bw_led_restore();
     bw_log_text("[bootweb] resetting via PSCI SYSTEM_RESET\r\n");
     __asm__ volatile("dsb sy; isb" ::: "memory");
     bw_psci_system_reset();

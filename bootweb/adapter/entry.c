@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "platform.h"
 extern unsigned char __bss_start[],__bss_end[];
+/* Shared with adapter/vendor_ram.c for pre-reset cleanup. */
+void bw_led_off(void);
+void bw_led_restore(void);
 /* Lives in .data (a non-zero initialiser keeps it out of BSS), so the wipe
  * below cannot clear the value captured on the first instructions. */
 uintptr_t bw_entry_x18 = 1;
@@ -124,8 +127,8 @@ static int bw_reset_pressed(void *context) {
 #define BW_SG_LED_BANK   0x10d10100u
 #define BW_SG_LED_BITS   0x0038u       /* gpio4 line3/4/5 = LAN2/3/4 */
 #define BW_SG_LED_MUX    0x10e20010u
-#define BW_SG_LED_MUX_MASK 0x00000f00u  /* p4-6..p4-9 mux fields */
-#define BW_SG_LED_MUX_GPIO 0x00000f00u
+#define BW_SG_LED_MUX_MASK 0x00000e00u  /* p4-7..p4-9 = gpio4.3..5 only */
+#define BW_SG_LED_MUX_GPIO 0x00000e00u
 static uint16_t bw_sg_led_dir, bw_sg_led_data;
 static uint32_t bw_sg_led_mux;
 /* mdio1 external bus: PHY 7 register 0x1b, LED0 manual control. */
@@ -189,7 +192,7 @@ static void bw_led_apply(int on) {
     if (on) *clr = BW_SG_LED_BITS; else *set = BW_SG_LED_BITS;
     bw_sg_phy_led_set(on);
 }
-static int bw_led_init(void) {
+static int bw_led_init_gpio(void) {
     volatile uint32_t *mux = (volatile uint32_t *)BW_SG_LED_MUX;
     volatile uint16_t *dir = (volatile uint16_t *)BW_SG_LED_BANK;
     volatile uint16_t *data = (volatile uint16_t *)(BW_SG_LED_BANK + 0x14u);
@@ -203,11 +206,10 @@ static int bw_led_init(void) {
     bw_sg_led_dir = *dir; bw_sg_led_data = *data;
     *set = BW_SG_LED_BITS; /* preset unlit */
     *dir = (uint16_t)(bw_sg_led_dir | BW_SG_LED_BITS);
-    bw_sg_phy_led_init();
     bw_led_ready = 1;
     return 1;
 }
-static void bw_led_restore(void) {
+void bw_led_restore(void) {
     volatile uint32_t *mux = (volatile uint32_t *)BW_SG_LED_MUX;
     volatile uint16_t *dir = (volatile uint16_t *)BW_SG_LED_BANK;
     volatile uint16_t *set = (volatile uint16_t *)(BW_SG_LED_BANK + 0x18u);
@@ -233,15 +235,17 @@ static void bw_led_restore(void) {
 #define BW_LED_MUX_GPIO  0x00000f00u   /* GPIO function = 1 */
 static uint32_t bw_led_mux_orig;
 static uint16_t bw_led_dir_orig;
+static uint16_t bw_led_data_orig;
 static int bw_led_ready;
 static void bw_led_apply(int on) {
     volatile uint16_t *set = (volatile uint16_t *)BW_LED_SET;
     volatile uint16_t *clr = (volatile uint16_t *)BW_LED_CLEAR;
     if (on) *clr = BW_LED_BITS; else *set = BW_LED_BITS; /* active-low: 0 = lit */
 }
-static int bw_led_init(void) {
+static int bw_led_init_gpio(void) {
     volatile uint32_t *mux = (volatile uint32_t *)BW_LED_MUX_REG;
     volatile uint16_t *dir = (volatile uint16_t *)BW_LED_BANK;
+    volatile uint16_t *data = (volatile uint16_t *)(BW_LED_BANK + 0x14u);
     uint32_t orig;
     if (bw_led_ready) return 1;
     orig = *mux;
@@ -249,23 +253,35 @@ static int bw_led_init(void) {
     if ((*mux & BW_LED_MUX_MASK) != BW_LED_MUX_GPIO) { *mux = orig; return 0; }
     bw_led_mux_orig = orig;
     bw_led_dir_orig = *dir;
+    bw_led_data_orig = *data;
     *(volatile uint16_t *)BW_LED_SET = BW_LED_BITS; /* preset high = unlit */
     *dir = (uint16_t)(bw_led_dir_orig | BW_LED_BITS);
     bw_led_ready = 1;
     return 1;
 }
-static void bw_led_restore(void) {
+void bw_led_restore(void) {
     if (!bw_led_ready) return;
+    *(volatile uint16_t *)(BW_LED_BANK + 0x14u) = bw_led_data_orig;
     *(volatile uint16_t *)BW_LED_BANK = bw_led_dir_orig;
     *(volatile uint32_t *)BW_LED_MUX_REG = bw_led_mux_orig;
     bw_led_ready = 0;
 }
 #endif
+/* Claim the GPIO lamps first; SG350H's LAN1 lives behind MDIO1 (PHY 0x1b),
+ * so only touch that PHY when the caller explicitly allows it (serve mode or
+ * after Reset has been confirmed). */
+static int bw_led_init(void) {
+    if (!bw_led_init_gpio()) return 0;
+#ifdef BW_SG350H
+    if (!bw_sg_phy_valid) bw_sg_phy_led_init();
+#endif
+    return 1;
+}
 static void bw_led_cb(void *context, int on) {
     (void)context;
     if (bw_led_ready) bw_led_apply(on);
 }
-static void bw_led_off(void) { if (bw_led_ready) bw_led_apply(0); }
+void bw_led_off(void) { if (bw_led_ready) bw_led_apply(0); }
 static void bw_led_delay_ms(unsigned ms) {
     uint64_t t0 = bw_gate_milliseconds(0);
     while (bw_gate_milliseconds(0) - t0 < ms) { }
@@ -292,11 +308,15 @@ static int bw_reset_gate(void) {
         return 0;
     }
     /* Claim the lamps for the whole gate. The 3 s wait window is itself the
-     * cue to press Reset, so the four LAN lamps blink at 250 ms throughout the
+     * cue to press Reset, so the LAN lamps blink at 250 ms throughout the
      * window and keep the same rhythm while the key is held; only entering the
-     * service switches to the 3-blink ready pattern. A normal boot pays the
-     * same 3 s and then restores mux/DIR below. */
-    bw_led_init();
+     * service switches to the 3-blink ready pattern. SG350H lights its three
+     * GPIO LAN2..4 here; its MDIO1 LAN1 is claimed only after Reset is seen.
+     * A normal boot pays the same 3 s and then restores mux/DIR below. */
+    /* Claim only the GPIO lamps before the key is confirmed. SG350H LAN1 is
+     * driven through MDIO1/PHY register 0x1b; writing it on every normal boot
+     * perturbs the GPY211C, so that write is deferred until Reset is seen. */
+    bw_led_init_gpio();
     io.context = 0;
 #ifdef BW_SG350H
     /* gpio0 line0 = p0-14; released 1, pressed 0, measured on the board. */
@@ -336,9 +356,10 @@ static int bw_reset_gate(void) {
             }
             bw_gate_poll(0);
         }
-        if (bw_reset_pressed(0))
+        if (bw_reset_pressed(0)) {
             bw_gate_puts("\r\n[bootweb] Reset down: keep holding 3s ...\r\n");
-        else
+            bw_led_init();      /* confirmed: now safe to claim the PHY LED */
+        } else
             bw_gate_puts("\r\n[bootweb] no Reset press: normal boot\r\n");
     }
     rc = bw_reset_entry(&io);
@@ -350,6 +371,21 @@ static int bw_reset_gate(void) {
     }
     *pinmux = orig;             /* restore the Reset pin mux after sampling */
     return rc == 1 ? 1 : 0;     /* 1 = held 3s, else normal boot */
+}
+
+/* bootm <kernel> skips the vendor do_zxboot tail at 0x624ec..0x62520. Replay
+ * its USB clock/handoff writes before returning to U-Boot; older kernels can
+ * otherwise hit USB DMA coherency failures. The SG350H boot path differs. */
+static void bw_zxboot_usb_handoff(void) {
+#ifndef BW_SG350H
+    volatile uint32_t *topcrm = (volatile uint32_t *)0x10e1003cu;
+    *(volatile uint32_t *)0x10e00078u = 0x00200020u;
+    *(volatile uint32_t *)0x10e0007cu = 0x00200020u;
+    if (*topcrm & 0x70u) {
+        *(volatile uint32_t *)0x1500001cu = 0x20022002u;
+        *(volatile uint32_t *)0x15000020u = 0x20022002u;
+    }
+#endif
 }
 
 int bootweb_entry(int argc,char *const argv[]) {
@@ -385,11 +421,17 @@ int bootweb_entry(int argc,char *const argv[]) {
     gate=force?1:bw_reset_gate();
     if(gate)bw_led_service_ready();   /* 3 short blinks, then steady on */
     if(bw_vendor_probe(&p)) {
-        if(!gate) { bw_led_off(); bw_led_restore(); }
+        if(!gate) {
+            bw_zxboot_usb_handoff();
+            bw_led_off();
+            bw_led_restore();
+        }
         return gate?1:0;
     }
     if(!gate) {
-        bw_led_off(); bw_led_restore();
+        bw_zxboot_usb_handoff();
+        bw_led_off();
+        bw_led_restore();
         return 0;
     }
     if(bw_vendor_net(&p))return 1;

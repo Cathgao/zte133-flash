@@ -10,7 +10,7 @@
 
 三层最终都是 `kernel 16 MiB + ubi 233 MiB`；失败路径仍需要 TTL 救砖，所以“免拆”指正常流程，不是零风险。
 
-> **2026-12-03 DTS 回退**：`zte133-openwrt` 已回退到 `2bd455ae2e`，F7005 DTS 恢复为 5 个实际分区（`u-boot`、`others`、`parameter tags`、`kernel`、`ubi`），没有 `whole flash`、`u-boot-env`、`bootweb` 节点。用当前源码新编的固件请按 **5 分区**处理，bootstrap 走 `kexec`；不要按 6 分区/`whole flash` 流程操作。
+> **2026-12-12 基线更新**：不再使用旧的 DTS 回退基线，过渡固件、诊断内核和 bootweb 镜像统一按最新 ZWRT v3.0 主线重建。内嵌 DTB 需保留 `zte,usb-top`/`zte,usb-phy`/`zte,usb-cci`/`resets`、F7005 `mdio0` GPIO8 复位，以及 SG350H 的 `mxl-gpy`/Uni-SerDes 补丁；仓库内旧二进制在同步前不要直接使用。
 
 ## 仓库内容
 
@@ -108,7 +108,7 @@ telnet/SSH 可用后：日常刷机看“刷机原理 → 3. bootweb 网页刷�
 
 > 2026-11-30 起 mtd label 由临时名 `bootflags` 改为原厂 `others`；bootweb 只接受 `others`，旧包需重新构建。
 >
-> **2026-12-03**：之前 8 节点/带 `whole flash` 的 DTS 已随 `2bd455ae2e` 回退删除，上表是当前唯一布局。
+> **2026-12-12**：布局以最新 ZWRT v3.0 主线 DTB 为准；旧的 8 节点/带 `whole flash` 的 DTS 和旧回退说明均不再适用。
 
 原厂没有 `mtdparts`，启动靠 `bootcmd=zxboot`；新内核的 DTB 使用固定分区，因此必须先把内核放到 `0x700000`、UBI 放到 `0x1700000`。
 
